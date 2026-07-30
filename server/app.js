@@ -2,6 +2,7 @@ const express = require('express')
 const cors = require('cors')
 const authRouter = require('./routes/auth')
 const documentsRouter = require('./routes/documents')
+const executeRouter = require('./routes/execute')
 
 const app = express()
 
@@ -20,6 +21,9 @@ app.use('/api/auth', authRouter)
 
 // Mount documents routes
 app.use('/api/documents', documentsRouter)
+
+// Mount execute routes
+app.use('/api/execute', executeRouter)
 
 // Health check route that verifies DB connectivity
 app.get('/api/health', async (req, res) => {

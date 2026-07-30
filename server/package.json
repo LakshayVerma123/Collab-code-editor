@@ -8,9 +8,12 @@
   "dependencies": {
     "bcrypt": "^6.0.0",
     "cors": "^2.8.6",
+    "diff": "^9.0.0",
     "dotenv": "^17.4.2",
     "express": "^5.2.1",
+    "axios": "^1.7.9",
     "jsonwebtoken": "^9.0.3",
+    "loro-crdt": "^1.13.8",
     "pg": "^8.22.0",
     "ws": "^8.21.1"
   },
