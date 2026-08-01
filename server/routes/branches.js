@@ -1,6 +1,7 @@
 const express = require('express')
 const db = require('../db')
 const { requireAuth } = require('../middleware/auth')
+const ws = require('../websocket')
 const { LoroDoc } = require('loro-crdt')
 
 const router = express.Router({ mergeParams: true })
@@ -11,7 +12,7 @@ async function verifyDocumentAccess(documentId, userId) {
     `SELECT d.id
      FROM documents d
      LEFT JOIN document_collaborators dc ON d.id = dc.document_id
-     WHERE d.id = $1 AND (d.owner_id = $2 OR dc.user_id = $2)`,
+     WHERE d.id = $1 AND (d.owner_id = $2 OR (dc.user_id = $2 AND dc.status = 'active'))`,
     [documentId, userId]
   )
   return result.rows.length > 0
@@ -62,7 +63,14 @@ router.post('/', async (req, res) => {
       [docId, branchName, sourceHeadCommitId, sourceHeadCommitId, userId]
     )
 
-    return res.status(201).json(result.rows[0])
+    const branch = result.rows[0]
+    try {
+      ws.broadcastToRoom(docId, { event: 'branches-changed', branchId: branch.id })
+    } catch (broadcastError) {
+      console.error('Broadcast branch created notification error', broadcastError)
+    }
+
+    return res.status(201).json(branch)
   } catch (err) {
     if (err && err.code === '23505') {
       return res.status(409).json({ error: 'Branch name already exists for this document' })
@@ -82,7 +90,7 @@ router.get('/', async (req, res) => {
 
   try {
     const result = await db.query(
-      `SELECT b.id, b.document_id, b.name, b.head_commit_id, b.created_at, b.created_by,
+      `SELECT b.id, b.document_id, b.name, b.head_commit_id, b.forked_from_commit_id, b.created_at, b.created_by,
               c.message AS head_message, c.commit_type AS head_commit_type, c.created_at AS head_created_at
        FROM branches b
        LEFT JOIN commits c ON b.head_commit_id = c.id
@@ -101,19 +109,19 @@ router.get('/', async (req, res) => {
 router.patch('/:branchId/fork', async (req, res) => {
   const { docId, branchId } = req.params
   const userId = req.user
-  const { sourceBranchId } = req.body || {}
+  const body = req.body || {}
+  const { sourceBranchId } = body
+  const hasSourceBranchId = Object.prototype.hasOwnProperty.call(body, 'sourceBranchId')
 
   if (!(await verifyDocumentAccess(docId, userId))) {
     return res.status(403).json({ error: 'Access denied' })
   }
 
-  if (!sourceBranchId) {
-    return res.status(400).json({ error: 'sourceBranchId is required' })
-  }
-
   try {
     const targetBranchResult = await db.query(
-      `SELECT id, head_commit_id FROM branches WHERE id = $1 AND document_id = $2`,
+      `SELECT id, document_id, name, head_commit_id, forked_from_commit_id, created_at, created_by
+       FROM branches
+       WHERE id = $1 AND document_id = $2`,
       [branchId, docId]
     )
 
@@ -121,14 +129,37 @@ router.patch('/:branchId/fork', async (req, res) => {
       return res.status(404).json({ error: 'Target branch not found' })
     }
 
-    const targetBranch = targetBranchResult.rows[0]
-    if (targetBranch.head_commit_id !== null) {
-      return res.status(400).json({ error: 'Cannot change fork point after commits exist on this branch.' })
+    if (!hasSourceBranchId) {
+      return res.json(targetBranchResult.rows[0])
+    }
+
+    if (sourceBranchId === null) {
+      const detachedBranchResult = await db.query(
+        `UPDATE branches
+         SET forked_from_commit_id = NULL
+         WHERE id = $1 AND document_id = $2
+         RETURNING id, document_id, name, head_commit_id, forked_from_commit_id, created_at, created_by`,
+        [branchId, docId]
+      )
+
+      const updatedBranch = detachedBranchResult.rows[0]
+      try {
+        ws.broadcastToRoom(docId, { event: 'branches-changed', branchId: updatedBranch.id })
+      } catch (broadcastError) {
+        console.error('Broadcast branch fork detached notification error', broadcastError)
+      }
+
+      return res.json(updatedBranch)
+    }
+
+    const normalizedSourceBranchId = typeof sourceBranchId === 'string' ? sourceBranchId.trim() : sourceBranchId
+    if (!normalizedSourceBranchId) {
+      return res.status(400).json({ error: 'sourceBranchId must be a valid branch id or null' })
     }
 
     const sourceBranchResult = await db.query(
       `SELECT head_commit_id FROM branches WHERE id = $1 AND document_id = $2`,
-      [sourceBranchId, docId]
+      [normalizedSourceBranchId, docId]
     )
 
     if (sourceBranchResult.rows.length === 0) {
@@ -139,13 +170,20 @@ router.patch('/:branchId/fork', async (req, res) => {
 
     const updatedBranchResult = await db.query(
       `UPDATE branches
-       SET forked_from_commit_id = $1, head_commit_id = $2
-       WHERE id = $3 AND document_id = $4
+       SET forked_from_commit_id = $1
+       WHERE id = $2 AND document_id = $3
        RETURNING id, document_id, name, head_commit_id, forked_from_commit_id, created_at, created_by`,
-      [sourceHeadCommitId, sourceHeadCommitId, branchId, docId]
+      [sourceHeadCommitId, branchId, docId]
     )
 
-    return res.json(updatedBranchResult.rows[0])
+    const updatedBranch = updatedBranchResult.rows[0]
+    try {
+      ws.broadcastToRoom(docId, { event: 'branches-changed', branchId: updatedBranch.id })
+    } catch (broadcastError) {
+      console.error('Broadcast branch fork attached notification error', broadcastError)
+    }
+
+    return res.json(updatedBranch)
   } catch (err) {
     console.error('Update branch fork error', err)
     return res.status(500).json({ error: 'Internal server error' })
@@ -211,8 +249,14 @@ router.delete('/:branchId', async (req, res) => {
 
       await client.query('COMMIT')
 
+      try {
+        ws.broadcastToRoom(docId, { event: 'branches-changed', branchId: branch.id })
+      } catch (broadcastError) {
+        console.error('Broadcast branch deleted notification error', broadcastError)
+      }
+
       return res.json({
-        message: 'Branch deleted successfully.',
+        success: true,
         warning,
       })
     } catch (err) {

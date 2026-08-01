@@ -1,33 +1,25 @@
 const express = require('express')
-const router = express.Router()
+const axios = require('axios')
 const { requireAuth } = require('../middleware/auth')
 
-const PISTON_API_URL = 'https://emkc.org/api/v2/piston/execute'
-const PISTON_RUNTIMES_URL = 'https://emkc.org/api/v2/piston/runtimes'
+const router = express.Router()
+
+const PISTON_API_URL = 'http://127.0.0.1:2000/api/v2/execute'
+const PISTON_RUNTIMES_URL = 'http://127.0.0.1:2000/api/v2/runtimes'
 
 router.use(requireAuth)
 
 router.get('/runtimes', async (req, res) => {
   try {
-    const controller = new AbortController()
-    const timeout = setTimeout(() => controller.abort(), 10000)
-
-    const response = await fetch(PISTON_RUNTIMES_URL, {
-      method: 'GET',
-      signal: controller.signal,
+    const response = await axios.get(PISTON_RUNTIMES_URL, {
+      timeout: 10000,
     })
 
-    clearTimeout(timeout)
-
-    const data = await response.json().catch(() => ({}))
-    if (!response.ok) {
-      return res.status(502).json({ error: data?.message || 'Failed to fetch runtimes' })
-    }
-
-    return res.json(data)
+    return res.json(response.data)
   } catch (err) {
-    if (err?.name === 'AbortError') {
-      return res.status(502).json({ error: 'Fetching runtimes timed out' })
+    if (err.response) {
+      console.error('Fetch runtimes upstream error', err.response.status, err.response.data)
+      return res.status(502).json({ error: 'Failed to fetch runtimes' })
     }
 
     console.error('Fetch runtimes error', err)
@@ -42,54 +34,45 @@ router.post('/', async (req, res) => {
     return res.status(400).json({ error: 'language is required' })
   }
 
+  if (version !== undefined && version !== null && typeof version !== 'string') {
+    return res.status(400).json({ error: 'version must be a string when provided' })
+  }
+
   if (!code || typeof code !== 'string') {
     return res.status(400).json({ error: 'code is required' })
   }
 
+  const payload = {
+    language: language.trim(),
+    files: [{ content: code }],
+  }
+
+  if (typeof version === 'string' && version.trim()) {
+    payload.version = version.trim()
+  }
+
   try {
-    const resolvedVersion = typeof version === 'string' && version.trim()
-      ? version.trim()
-      : undefined
-
-    const payload = {
-      language: language.trim(),
-      files: [{ content: code }],
-    }
-
-    if (resolvedVersion) {
-      payload.version = resolvedVersion
-    }
-
-    const controller = new AbortController()
-    const timeout = setTimeout(() => controller.abort(), 10000)
-
-    const response = await fetch(PISTON_API_URL, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-      signal: controller.signal,
+    const response = await axios.post(PISTON_API_URL, payload, {
+      timeout: 10000,
     })
-
-    clearTimeout(timeout)
-
-    const data = await response.json().catch(() => ({}))
-    if (!response.ok) {
-      return res.status(502).json({
-        error: data?.message || 'Code execution failed',
-      })
-    }
 
     return res.json({
-      stdout: data?.run?.stdout || '',
-      stderr: data?.run?.stderr || '',
-      code: data?.run?.code ?? 0,
-      language: data?.language || language.trim(),
-      version: data?.version || resolvedVersion || null,
-      raw: data,
+      stdout: response.data?.run?.stdout || '',
+      stderr: response.data?.run?.stderr || '',
+      exitCode: response.data?.run?.code ?? 0,
     })
   } catch (err) {
-    if (err?.name === 'AbortError') {
-      return res.status(502).json({ error: 'Code execution timed out' })
+    if (err.response) {
+      const status = err.response.status
+      const upstreamMessage = err.response.data?.message || err.response.data?.error || 'Code execution failed'
+
+      console.error('Execute code upstream error', status, err.response.data)
+
+      if (status === 400) {
+        return res.status(400).json({ error: upstreamMessage })
+      }
+
+      return res.status(502).json({ error: 'Code execution failed' })
     }
 
     console.error('Execute code error', err)

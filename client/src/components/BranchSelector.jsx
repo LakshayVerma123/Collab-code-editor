@@ -2,14 +2,14 @@ import { useEffect, useState } from 'react'
 import { useParams } from 'react-router-dom'
 import { useAuth } from '../AuthContext'
 
-export default function BranchSelector({ currentCommitId, onBranchChange, refreshSignal, onForkPointChanged }) {
+export default function BranchSelector({ currentCommitId, onBranchChange, refreshSignal, onDataChanged }) {
   const { id: documentId } = useParams()
   const { token } = useAuth()
   const [branches, setBranches] = useState([])
+  const [commits, setCommits] = useState([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [selected, setSelected] = useState('')
-  const [refreshNonce, setRefreshNonce] = useState(0)
   const [showCreateModal, setShowCreateModal] = useState(false)
   const [createName, setCreateName] = useState('')
   const [createForkFromBranchId, setCreateForkFromBranchId] = useState('')
@@ -20,6 +20,8 @@ export default function BranchSelector({ currentCommitId, onBranchChange, refres
   const [forkSourceBranchId, setForkSourceBranchId] = useState('')
   const [forkSaving, setForkSaving] = useState(false)
   const [forkError, setForkError] = useState('')
+  const [deletingBranchId, setDeletingBranchId] = useState('')
+  const [deleteError, setDeleteError] = useState({ branchId: '', message: '' })
 
   useEffect(() => {
     if (!documentId) return
@@ -27,19 +29,36 @@ export default function BranchSelector({ currentCommitId, onBranchChange, refres
     async function fetchBranches() {
       setLoading(true)
       setError('')
+
       try {
-        const res = await fetch(`http://localhost:1234/api/documents/${documentId}/branches`, {
-          headers: { Authorization: `Bearer ${token}` },
-        })
-        if (!res.ok) {
-          const data = await res.json()
+        const [branchesRes, commitsRes] = await Promise.all([
+          fetch(`http://localhost:1234/api/documents/${documentId}/branches`, {
+            headers: { Authorization: `Bearer ${token}` },
+          }),
+          fetch(`http://localhost:1234/api/documents/${documentId}/commits`, {
+            headers: { Authorization: `Bearer ${token}` },
+          }),
+        ])
+
+        if (!branchesRes.ok) {
+          const data = await branchesRes.json()
           throw new Error(data.error || 'Failed to load branches')
         }
-        const data = await res.json()
-        setBranches(data)
-        if (data.length > 0 && (!selected || !data.some((branch) => branch.name === selected))) {
-          setSelected(data[0].name)
-          onBranchChange?.(data[0])
+
+        if (!commitsRes.ok) {
+          const data = await commitsRes.json()
+          throw new Error(data.error || 'Failed to load commits')
+        }
+
+        const branchesData = await branchesRes.json()
+        const commitsData = await commitsRes.json()
+
+        setBranches(branchesData)
+        setCommits(commitsData)
+
+        if (branchesData.length > 0 && (!selected || !branchesData.some((branch) => branch.name === selected))) {
+          setSelected(branchesData[0].name)
+          onBranchChange?.(branchesData[0])
         }
       } catch (err) {
         setError(err.message)
@@ -49,7 +68,7 @@ export default function BranchSelector({ currentCommitId, onBranchChange, refres
     }
 
     fetchBranches()
-  }, [documentId, token, refreshSignal, refreshNonce])
+  }, [documentId, token, refreshSignal])
 
   const handleSelect = (e) => {
     const name = e.target.value
@@ -100,7 +119,7 @@ export default function BranchSelector({ currentCommitId, onBranchChange, refres
       setSelected(data.name)
       onBranchChange?.(data)
       setShowCreateModal(false)
-      setRefreshNonce((value) => value + 1)
+      onDataChanged?.()
     } catch (err) {
       setCreateError(err.message)
     } finally {
@@ -109,26 +128,25 @@ export default function BranchSelector({ currentCommitId, onBranchChange, refres
   }
 
   const openForkInline = (branch) => {
+    if (forkTargetBranch?.id === branch.id && showForkModal) {
+      setShowForkModal(false)
+      setForkTargetBranch(null)
+      setForkSourceBranchId('')
+      setForkError('')
+      return
+    }
+
     setForkTargetBranch(branch)
     setForkSourceBranchId('')
     setForkError('')
     setShowForkModal(true)
   }
 
-  const handleBranchLabelClick = (branch) => {
-    if (branch.head_commit_id !== null || branch.forked_from_commit_id !== null) {
-      return
-    }
-
-    openForkInline(branch)
-  }
-
-  const handleSetForkPointSubmit = async (e) => {
-    e.preventDefault()
+  const handleSetForkPointSubmit = async () => {
     if (!forkTargetBranch) return
 
     if (!forkSourceBranchId) {
-      setForkError('Please choose a source branch.')
+      setForkError('Please choose an action.')
       return
     }
 
@@ -136,24 +154,27 @@ export default function BranchSelector({ currentCommitId, onBranchChange, refres
     setForkError('')
 
     try {
+      const payload = forkSourceBranchId === '__detach'
+        ? { sourceBranchId: null }
+        : { sourceBranchId: forkSourceBranchId }
+
       const res = await fetch(`http://localhost:1234/api/documents/${documentId}/branches/${forkTargetBranch.id}/fork`, {
         method: 'PATCH',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify({ sourceBranchId: forkSourceBranchId }),
+        body: JSON.stringify(payload),
       })
 
       const data = await res.json()
       if (!res.ok) {
-        throw new Error(data.error || 'Failed to set fork point')
+        throw new Error(data.error || 'Failed to update fork point')
       }
 
       setBranches((cur) => cur.map((branch) => (branch.id === data.id ? data : branch)))
       setShowForkModal(false)
-      setRefreshNonce((value) => value + 1)
-      onForkPointChanged?.()
+      onDataChanged?.()
     } catch (err) {
       setForkError(err.message)
     } finally {
@@ -161,7 +182,71 @@ export default function BranchSelector({ currentCommitId, onBranchChange, refres
     }
   }
 
-  if (loading) return <div className="d-flex gap-2 align-items-center"><select className="form-select" disabled><option>Loading branches...</option></select><button type="button" className="btn btn-outline-secondary" disabled>Create Branch</button></div>
+  const handleDeleteBranch = async (branch) => {
+    const confirmed = window.confirm('Delete this branch and all its commits? This cannot be undone.')
+    if (!confirmed) return
+
+    setDeletingBranchId(branch.id)
+    setDeleteError({ branchId: '', message: '' })
+
+    try {
+      const res = await fetch(`http://localhost:1234/api/documents/${documentId}/branches/${branch.id}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` },
+      })
+
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        throw new Error(data.error || 'Failed to delete branch')
+      }
+
+      if (data.warning) {
+        window.alert(data.warning)
+      }
+
+      onDataChanged?.()
+    } catch (err) {
+      setDeleteError({ branchId: branch.id, message: err.message })
+    } finally {
+      setDeletingBranchId('')
+    }
+  }
+
+  const resolveForkSourceName = (branch) => {
+    if (branch.forked_from_commit_id === null) {
+      return null
+    }
+
+    const sourceCommit = commits.find((commit) => commit.id === branch.forked_from_commit_id)
+    const sourceBranch = sourceCommit ? branches.find((candidate) => candidate.id === sourceCommit.branch_id) : null
+    console.log('[BranchSelector] Fork source lookup', {
+      branchId: branch.id,
+      forked_from_commit_id: branch.forked_from_commit_id,
+      commitsLength: commits.length,
+      foundCommit: Boolean(sourceCommit),
+      sourceCommitBranchId: sourceCommit ? sourceCommit.branch_id : null,
+      foundBranch: Boolean(sourceBranch),
+    })
+    if (!sourceCommit || !sourceCommit.branch_id) {
+      return null
+    }
+
+    return sourceBranch ? sourceBranch.name : null
+  }
+
+  if (loading) {
+    return (
+      <div className="d-flex gap-2 align-items-center">
+        <select className="form-select" disabled>
+          <option>Loading branches...</option>
+        </select>
+        <button type="button" className="btn btn-outline-secondary" disabled>
+          Create Branch
+        </button>
+      </div>
+    )
+  }
+
   if (error) return <div className="text-danger">{error}</div>
 
   return (
@@ -181,50 +266,90 @@ export default function BranchSelector({ currentCommitId, onBranchChange, refres
 
       <div className="mt-2">
         {branches.map((branch) => {
-          const isForkEligible = branch.head_commit_id === null && branch.forked_from_commit_id === null
+          const isForked = branch.forked_from_commit_id !== null
+          const sourceBranchName = isForked ? resolveForkSourceName(branch) : null
           const isInlineOpen = showForkModal && forkTargetBranch?.id === branch.id
+          const canDelete = branch.name !== 'main'
+          const isDeleting = deletingBranchId === branch.id
+          const branchDeleteError = deleteError.branchId === branch.id ? deleteError.message : ''
 
           return (
             <div
               key={branch.id}
-              className={`border rounded p-2 mb-2 ${isForkEligible ? 'border-dashed bg-light-subtle' : ''}`}
-              style={{ cursor: isForkEligible ? 'pointer' : 'default' }}
-              onClick={() => {
-                if (isForkEligible) {
-                  handleBranchLabelClick(branch)
-                }
-              }}
+              className={`border rounded p-2 mb-2 ${!isForked ? 'border-dashed bg-light-subtle' : ''}`}
             >
               <div className="d-flex justify-content-between align-items-center">
                 <div className="d-flex align-items-center gap-2">
-                  <span className={isForkEligible ? 'text-muted' : ''}>{branch.name}</span>
-                  {isForkEligible ? (
-                    <span className="badge bg-warning-subtle text-warning-emphasis">Unforked</span>
+                  <span className={!isForked ? 'text-muted' : ''}>{branch.name}</span>
+                  {branch.name !== 'main' ? (
+                    isForked && sourceBranchName ? (
+                      <button
+                        type="button"
+                        className="badge border-0 bg-success-subtle text-success-emphasis"
+                        onClick={() => openForkInline(branch)}
+                        title="Edit fork point"
+                      >
+                        Forked from {sourceBranchName}
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="badge border-0 bg-warning-subtle text-warning-emphasis"
+                        onClick={() => openForkInline(branch)}
+                        title="Set fork point"
+                      >
+                        Unforked
+                      </button>
+                    )
                   ) : null}
                 </div>
+                {canDelete ? (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-outline-danger"
+                    disabled={isDeleting}
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      handleDeleteBranch(branch)
+                    }}
+                  >
+                    {isDeleting ? 'Deleting...' : 'Delete'}
+                  </button>
+                ) : null}
               </div>
+
+              {branchDeleteError ? <div className="text-danger small mt-2">{branchDeleteError}</div> : null}
+
               {isInlineOpen ? (
-                <div className="mt-2" onClick={(e) => e.stopPropagation()}>
-                  <label className="form-label small mb-1">Fork this branch from:</label>
+                <div className="mt-2">
+                  <label className="form-label small mb-1">Update fork point:</label>
                   <select
                     className="form-select form-select-sm"
                     value={forkSourceBranchId}
                     onChange={(e) => setForkSourceBranchId(e.target.value)}
                   >
-                    <option value="">Choose a branch</option>
-                    {branches.filter((candidate) => candidate.id !== branch.id).map((candidate) => (
-                      <option key={candidate.id} value={candidate.id}>
-                        {candidate.name}
-                      </option>
-                    ))}
+                    <option value="">Choose an action</option>
+                    {isForked ? <option value="__detach">Detach (remove fork point)</option> : null}
+                    {branches
+                      .filter((candidate) => candidate.id !== branch.id)
+                      .map((candidate) => (
+                        <option key={candidate.id} value={candidate.id}>
+                          {candidate.name}
+                        </option>
+                      ))}
                   </select>
                   {forkError && <div className="text-danger small mt-2">{forkError}</div>}
                   <div className="d-flex gap-2 mt-2">
                     <button type="button" className="btn btn-sm btn-secondary" onClick={() => setShowForkModal(false)}>
                       Cancel
                     </button>
-                    <button type="button" className="btn btn-sm btn-primary" disabled={forkSaving || !forkSourceBranchId} onClick={handleSetForkPointSubmit}>
-                      {forkSaving ? 'Saving...' : 'Set fork point'}
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-primary"
+                      disabled={forkSaving || !forkSourceBranchId}
+                      onClick={handleSetForkPointSubmit}
+                    >
+                      {forkSaving ? 'Saving...' : 'Save'}
                     </button>
                   </div>
                 </div>
@@ -275,7 +400,6 @@ export default function BranchSelector({ currentCommitId, onBranchChange, refres
           </div>
         </div>
       )}
-
     </div>
   )
 }

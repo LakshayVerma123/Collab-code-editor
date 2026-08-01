@@ -1,6 +1,7 @@
 const express = require('express')
 const cors = require('cors')
 const authRouter = require('./routes/auth')
+const joinRequestsRouter = require('./routes/joinRequests')
 const documentsRouter = require('./routes/documents')
 const executeRouter = require('./routes/execute')
 
@@ -18,6 +19,9 @@ app.use(
 
 // Mount authentication routes
 app.use('/api/auth', authRouter)
+
+// Mount join request routes
+app.use('/api', joinRequestsRouter)
 
 // Mount documents routes
 app.use('/api/documents', documentsRouter)

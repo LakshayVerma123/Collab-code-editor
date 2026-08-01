@@ -12,7 +12,7 @@ async function verifyDocumentAccess(documentId, userId) {
     `SELECT d.id
      FROM documents d
      LEFT JOIN document_collaborators dc ON d.id = dc.document_id
-     WHERE d.id = $1 AND (d.owner_id = $2 OR dc.user_id = $2)`,
+     WHERE d.id = $1 AND (d.owner_id = $2 OR (dc.user_id = $2 AND dc.status = 'active'))`,
     [documentId, userId]
   )
   return result.rows.length > 0
@@ -73,7 +73,7 @@ router.get('/', async (req, res) => {
 
   try {
     const result = await db.query(
-      `SELECT c.id, c.document_id, c.parent_commit_id, c.author_id, c.message, c.commit_type,
+      `SELECT c.id, c.document_id, c.parent_commit_id, c.author_id, c.branch_id, c.message, c.commit_type,
               c.created_at, u.display_name AS author_display_name
        FROM commits c
        JOIN users u ON c.author_id = u.id
@@ -355,6 +355,71 @@ router.get('/:commitId/snapshot', async (req, res) => {
     return res.json({ snapshot: snapshot ? snapshot.toString('base64') : null })
   } catch (err) {
     console.error('Get commit snapshot error', err)
+    return res.status(500).json({ error: 'Internal server error' })
+  }
+})
+
+router.delete('/:commitId', async (req, res) => {
+  const { docId, commitId } = req.params
+  const userId = req.user
+
+  if (!(await verifyDocumentAccess(docId, userId))) {
+    return res.status(403).json({ error: 'Access denied' })
+  }
+
+  try {
+    const commitResult = await db.query(
+      `SELECT id, document_id, parent_commit_id, author_id, branch_id
+       FROM commits
+       WHERE id = $1 AND document_id = $2`,
+      [commitId, docId]
+    )
+
+    if (commitResult.rows.length === 0) {
+      return res.status(404).json({ error: 'Commit not found' })
+    }
+
+    const commit = commitResult.rows[0]
+    if (commit.branch_id === null && commit.author_id !== userId) {
+      return res.status(403).json({ error: 'Access denied' })
+    }
+
+    const dependentCommitResult = await db.query(
+      `SELECT id, parent_commit_id
+       FROM commits
+       WHERE document_id = $1
+         AND parent_commit_id = $2
+       LIMIT 1`,
+      [docId, commitId]
+    )
+
+    if (dependentCommitResult.rows.length > 0) {
+      return res.status(400).json({ error: 'Cannot delete: other commits depend on this one.' })
+    }
+
+    const branchRefResult = await db.query(
+      `SELECT id, name, head_commit_id, forked_from_commit_id
+       FROM branches
+       WHERE document_id = $1
+         AND (head_commit_id = $2 OR forked_from_commit_id = $2)
+       ORDER BY name ASC
+       LIMIT 1`,
+      [docId, commitId]
+    )
+
+    if (branchRefResult.rows.length > 0) {
+      return res.status(400).json({ error: `Cannot delete: branch '${branchRefResult.rows[0].name}' points to this commit.` })
+    }
+
+    await db.query(
+      `DELETE FROM commits
+       WHERE id = $1 AND document_id = $2`,
+      [commitId, docId]
+    )
+
+    return res.json({ success: true })
+  } catch (err) {
+    console.error('Delete commit error', err)
     return res.status(500).json({ error: 'Internal server error' })
   }
 })

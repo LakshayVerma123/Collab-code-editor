@@ -1,11 +1,13 @@
 import { useEffect, useState } from 'react'
 import PushModal from './PushModal'
 
-export default function PendingCommits({ documentId, token, currentBranch, refreshSignal, onPush, PushModalComponent }) {
+export default function PendingCommits({ documentId, token, currentBranch, refreshSignal, onPush, onDataChanged, PushModalComponent }) {
   const [pendingCommits, setPendingCommits] = useState([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [isPushOpen, setIsPushOpen] = useState(false)
+  const [deletingCommitId, setDeletingCommitId] = useState('')
+  const [deleteError, setDeleteError] = useState({ commitId: '', message: '' })
   const ModalComponent = PushModalComponent || PushModal
 
   const fetchPendingCommits = async () => {
@@ -41,6 +43,37 @@ export default function PendingCommits({ documentId, token, currentBranch, refre
     setPendingCommits([])
     fetchPendingCommits()
     onPush?.()
+    onDataChanged?.()
+  }
+
+  const handleDeleteCommit = async (commit) => {
+    const confirmed = window.confirm('Delete this commit? This cannot be undone.')
+    if (!confirmed) return
+
+    setDeletingCommitId(commit.id)
+    setDeleteError({ commitId: '', message: '' })
+
+    try {
+      const response = await fetch(
+        `http://localhost:1234/api/documents/${documentId}/commits/${commit.id}`,
+        {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${token}` },
+        }
+      )
+
+      const data = await response.json().catch(() => ({}))
+      if (!response.ok) {
+        const message = data.error || 'Failed to delete commit'
+        throw new Error(message)
+      }
+
+      onDataChanged?.()
+    } catch (err) {
+      setDeleteError({ commitId: commit.id, message: err.message })
+    } finally {
+      setDeletingCommitId('')
+    }
   }
 
   return (
@@ -61,14 +94,30 @@ export default function PendingCommits({ documentId, token, currentBranch, refre
 
         {!loading && !error && pendingCommits.length > 0 && (
           <ol className="list-group list-group-numbered">
-            {pendingCommits.map((commit) => (
-              <li key={commit.id} className="list-group-item d-flex justify-content-between align-items-start">
-                <div>
-                  <div className="fw-bold">{commit.message}</div>
-                  <div className="text-muted small">{new Date(commit.created_at).toLocaleString()}</div>
-                </div>
-              </li>
-            ))}
+            {pendingCommits.map((commit) => {
+              const isDeleting = deletingCommitId === commit.id
+              const commitDeleteError = deleteError.commitId === commit.id ? deleteError.message : ''
+
+              return (
+                <li key={commit.id} className="list-group-item">
+                  <div className="d-flex justify-content-between align-items-start gap-2">
+                    <div>
+                      <div className="fw-bold">{commit.message}</div>
+                      <div className="text-muted small">{new Date(commit.created_at).toLocaleString()}</div>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-outline-danger"
+                      disabled={isDeleting}
+                      onClick={() => handleDeleteCommit(commit)}
+                    >
+                      {isDeleting ? 'Deleting...' : 'Delete'}
+                    </button>
+                  </div>
+                  {commitDeleteError ? <div className="text-danger small mt-2">{commitDeleteError}</div> : null}
+                </li>
+              )
+            })}
           </ol>
         )}
       </div>

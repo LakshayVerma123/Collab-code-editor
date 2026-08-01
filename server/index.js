@@ -1,11 +1,13 @@
 const WebSocket = require('ws')
 const http = require('http')
 const app = require('./app')
+const websocket = require('./websocket')
 
 const port = process.env.PORT || 1234
 
 const server = http.createServer(app)
 const wss = new WebSocket.Server({ server })
+websocket.setWebSocketServer(wss)
 
 wss.on('connection', (ws) => {
   ws.room = null
@@ -35,9 +37,9 @@ wss.on('connection', (ws) => {
       return // join messages are never relayed
     }
 
-    if (type === 'update') {
+    if (type === 'update' || type === 'notify') {
       if (ws.room !== room) {
-        return // ignore updates for a room this client hasn't joined
+        return // ignore messages for a room this client hasn't joined
       }
 
       for (const client of wss.clients) {

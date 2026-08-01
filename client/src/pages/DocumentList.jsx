@@ -6,6 +6,10 @@ export default function DocumentList() {
   const [documents, setDocuments] = useState([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
+  const [joinCode, setJoinCode] = useState('')
+  const [joinMessage, setJoinMessage] = useState('')
+  const [joinError, setJoinError] = useState('')
+  const [joining, setJoining] = useState(false)
   const [newDocTitle, setNewDocTitle] = useState('')
   const [creatingDoc, setCreatingDoc] = useState(false)
   const { token } = useAuth()
@@ -68,6 +72,72 @@ export default function DocumentList() {
     }
   }
 
+  const handleRequestJoin = async (e) => {
+    e.preventDefault()
+    setJoinError('')
+    setJoinMessage('')
+
+    if (!joinCode.trim()) {
+      setJoinError('Invite code is required')
+      return
+    }
+
+    setJoining(true)
+    try {
+      const response = await fetch('http://localhost:1234/api/join', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ code: joinCode.trim() }),
+      })
+
+      const data = await response.json().catch(() => ({}))
+      if (!response.ok) {
+        setJoinError(data.error || 'Failed to submit join request')
+        return
+      }
+
+      setJoinMessage(data.message || 'Request sent, waiting for approval')
+      setJoinCode('')
+    } catch (err) {
+      setJoinError('Error requesting access: ' + err.message)
+    } finally {
+      setJoining(false)
+    }
+  }
+
+  const handleDeleteDocument = async (e, document) => {
+    e.stopPropagation()
+
+    const confirmation = window.prompt(
+      `This permanently deletes the document and all its history. Type the document name to confirm:`
+    )
+
+    if (confirmation !== document.title) {
+      return
+    }
+
+    try {
+      const response = await fetch(`http://localhost:1234/api/documents/${document.id}`, {
+        method: 'DELETE',
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      })
+
+      if (!response.ok) {
+        const data = await response.json().catch(() => ({}))
+        throw new Error(data.error || 'Failed to delete document')
+      }
+
+      setDocuments((current) => current.filter((doc) => doc.id !== document.id))
+    } catch (err) {
+      setError('Error deleting document: ' + err.message)
+    }
+  }
+
   return (
     <div className="container mt-4">
       <div className="d-flex justify-content-between align-items-center mb-4">
@@ -84,6 +154,28 @@ export default function DocumentList() {
 
       {error && <div className="alert alert-danger">{error}</div>}
 
+      <div className="card mb-4">
+        <div className="card-body">
+          <h5 className="card-title">Join a Document</h5>
+          <form onSubmit={handleRequestJoin}>
+            <div className="mb-3">
+              <input
+                type="text"
+                className="form-control"
+                placeholder="Enter document invite code"
+                value={joinCode}
+                onChange={(e) => setJoinCode(e.target.value)}
+              />
+            </div>
+            <button type="submit" className="btn btn-primary" disabled={joining}>
+              {joining ? 'Requesting…' : 'Request to Join'}
+            </button>
+          </form>
+          {joinMessage && <div className="alert alert-success mt-3">{joinMessage}</div>}
+          {joinError && <div className="alert alert-danger mt-3">{joinError}</div>}
+        </div>
+      </div>
+
       {loading && <div className="alert alert-info">Loading documents...</div>}
 
       {!loading && documents.length === 0 && (
@@ -99,7 +191,20 @@ export default function DocumentList() {
               onClick={() => navigate(`/documents/${doc.id}`)}
             >
               <div className="card-body">
-                <h5 className="card-title">{doc.title}</h5>
+                <div className="d-flex justify-content-between align-items-start">
+                  <div>
+                    <h5 className="card-title">{doc.title}</h5>
+                  </div>
+                  {doc.is_owner && (
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-outline-danger"
+                      onClick={(e) => handleDeleteDocument(e, doc)}
+                    >
+                      Delete
+                    </button>
+                  )}
+                </div>
                 <p className="card-text text-muted">
                   Updated: {new Date(doc.updated_at).toLocaleDateString()}
                 </p>

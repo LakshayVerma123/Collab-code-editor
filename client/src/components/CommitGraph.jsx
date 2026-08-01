@@ -1,15 +1,72 @@
-import { useEffect, useMemo, useState, useCallback } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useParams } from 'react-router-dom'
-import ReactFlow, { Background, Controls, Position, ReactFlowProvider, useReactFlow } from 'reactflow'
+import ReactFlow, { Background, BaseEdge, Controls, EdgeText, Handle, Position, useReactFlow } from 'reactflow'
 import 'reactflow/dist/style.css'
 import { useAuth } from '../AuthContext'
 
-const laneWidth = 130
-const lanePadding = 10
-const nodeWidth = 90
-const nodeHeight = 90
-const timeStep = 100
+const laneWidth = 250
+const lanePadding = 40
+const nodeWidth = 150
+const nodeHeight = 120
+const timeStep = 150
 const defaultGraphLimit = 30
+
+function ForkEdge({ sourceX, sourceY, targetX, targetY, markerEnd, style, label, labelStyle, labelBgStyle, zIndex }) {
+  const routeY = Math.max(sourceY, targetY) + nodeHeight + 60
+  const path = `M ${sourceX} ${sourceY} V ${routeY} H ${targetX} V ${targetY}`
+  const labelX = (sourceX + targetX) / 2
+  const labelY = routeY - 12
+
+  return (
+    <>
+      <BaseEdge path={path} markerEnd={markerEnd} style={style} zIndex={zIndex} />
+      {label ? (
+        <EdgeText
+          x={labelX}
+          y={labelY}
+          label={label}
+          labelStyle={labelStyle}
+          labelBgStyle={labelBgStyle}
+          labelShowBg
+          labelBgPadding={[6, 3]}
+          labelBgBorderRadius={4}
+        />
+      ) : null}
+    </>
+  )
+}
+
+function CommitNode({ data }) {
+  return (
+    <>
+      <Handle type="target" position={Position.Top} id="top-target" />
+      <Handle type="source" position={Position.Top} id="top-source" />
+      <Handle type="target" position={Position.Right} id="right-target" />
+      <Handle type="source" position={Position.Right} id="right-source" />
+      <Handle type="target" position={Position.Bottom} id="bottom-target" />
+      <Handle type="source" position={Position.Bottom} id="bottom-source" />
+      <Handle type="target" position={Position.Left} id="left-target" />
+      <Handle type="source" position={Position.Left} id="left-source" />
+      {data.label}
+    </>
+  )
+}
+
+function GraphToolbar() {
+  const { fitView } = useReactFlow()
+
+  return (
+    <div style={{ position: 'absolute', top: 12, right: 12, zIndex: 20 }}>
+      <button
+        type="button"
+        className="btn btn-sm btn-outline-secondary"
+        onClick={() => fitView({ padding: 0.1 })}
+      >
+        Fit to view
+      </button>
+    </div>
+  )
+}
 
 export default function CommitGraph({ onNodeClick, refreshSignal = 0 }) {
   const { id: documentId } = useParams()
@@ -90,6 +147,7 @@ export default function CommitGraph({ onNodeClick, refreshSignal = 0 }) {
 
     const nodes = []
     const edges = []
+    const nodePositionById = {}
 
     orderedBranches.forEach((branch) => {
       const sortedBranchCommits = commitsByBranch[branch.id] || []
@@ -98,12 +156,12 @@ export default function CommitGraph({ onNodeClick, refreshSignal = 0 }) {
 
       sortedBranchCommits.forEach((commit) => {
         const y = globalIndexById[commit.id] * timeStep + lanePadding
+        nodePositionById[commit.id] = { x, y }
 
         nodes.push({
           id: commit.id,
+          type: 'commitNode',
           position: { x, y },
-          sourcePosition: Position.Bottom,
-          targetPosition: Position.Top,
           data: {
             label: (
               <div style={{
@@ -116,7 +174,7 @@ export default function CommitGraph({ onNodeClick, refreshSignal = 0 }) {
                 textAlign: 'center',
               }}>
                 <div style={{
-                  fontSize: 12,
+                  fontSize: 20,
                   fontWeight: 700,
                   overflow: 'hidden',
                   textOverflow: 'ellipsis',
@@ -126,7 +184,7 @@ export default function CommitGraph({ onNodeClick, refreshSignal = 0 }) {
                 }}>
                   {commit.message || commit.id.slice(0, 8)}
                 </div>
-                <div style={{ fontSize: 9, color: '#868e96', marginTop: 6 }}>
+                <div style={{ fontSize: 15, color: '#868e96', marginTop: 6 }}>
                   {new Date(commit.created_at).toLocaleDateString()}
                 </div>
               </div>
@@ -150,7 +208,8 @@ export default function CommitGraph({ onNodeClick, refreshSignal = 0 }) {
               id: `edge-parent-${commit.id}`,
               source: parent.id,
               target: commit.id,
-              sourceHandle: null,
+              sourceHandle: 'bottom-source',
+              targetHandle: 'top-target',
               type: 'straight',
               style: { stroke: '#6c757d', strokeWidth: 2 },
               markerEnd: { type: 'arrowclosed', color: '#6c757d' },
@@ -160,14 +219,20 @@ export default function CommitGraph({ onNodeClick, refreshSignal = 0 }) {
       })
 
       if (branch.name !== 'main' && branch.forked_from_commit_id && sortedBranchCommits.length > 0) {
+        const sourceCommit = commits.find((commit) => commit.id === branch.forked_from_commit_id)
+        const sourceBranch = sourceCommit ? branches.find((candidate) => candidate.id === sourceCommit.branch_id) : null
         edges.push({
           id: `edge-fork-${branch.id}`,
           source: branch.forked_from_commit_id,
           target: sortedBranchCommits[0].id,
           type: 'smoothstep',
+          sourceHandle: 'bottom-source',
+          targetHandle: 'bottom-target',
           style: { stroke: '#0d6efd', strokeWidth: 2, strokeDasharray: '5 5' },
           markerEnd: { type: 'arrowclosed', color: '#0d6efd' },
-          label: `from ${orderedBranches.find((b) => b.id === branch.id)?.name ? 'main' : ''}`,
+          label: sourceBranch ? `from ${sourceBranch.name}` : '',
+          labelStyle: { fill: '#0d6efd', fontWeight: 600, fontSize: 20 },
+          labelBgStyle: { fill: '#ffffff', fillOpacity: 0.9 },
           zIndex: 1000,
         })
       }
@@ -175,6 +240,9 @@ export default function CommitGraph({ onNodeClick, refreshSignal = 0 }) {
 
     return { nodes, edges }
   }, [branches, commits])
+
+  const edgeTypes = useMemo(() => ({ forkEdge: ForkEdge }), [])
+  const nodeTypes = useMemo(() => ({ commitNode: CommitNode }), [])
 
   if (loading) return <div className="text-muted">Loading commit graph...</div>
   if (error) return <div className="text-danger">{error}</div>
@@ -219,19 +287,24 @@ export default function CommitGraph({ onNodeClick, refreshSignal = 0 }) {
         </button>
       </div>
       {!collapsed && (
-        <div style={{ width: '100%', aspectRatio: '1 / 1', maxHeight: '800px' }}>
+        <div style={{ width: '100%', aspectRatio: '1 / 1', maxHeight: '800px', position: 'relative' }}>
           <ReactFlow
             nodes={nodes}
             edges={edges}
+            edgeTypes={edgeTypes}
+            nodeTypes={nodeTypes}
             fitView
+            fitViewOptions={{ padding: 0.1 }}
+            minZoom={0.1}
             nodesDraggable={false}
             nodesConnectable={false}
             elementsSelectable={true}
             onNodeClick={(_, node) => onNodeClick?.(node.id)}
             style={{ width: '100%', height: '100%' }}
           >
+            <GraphToolbar />
             <Background gap={20} />
-            <Controls showInteractive={false} showZoom={true} showFitView={true} />
+            <Controls showInteractive={false} showZoom={true} showFitView={false} />
           </ReactFlow>
         </div>
       )}

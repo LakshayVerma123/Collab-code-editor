@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { useParams } from 'react-router-dom'
+import { useNavigate, useParams } from 'react-router-dom'
 import { useAuth } from './AuthContext'
 import { LoroExtensions } from 'loro-codemirror'
 import { basicSetup } from 'codemirror'
@@ -8,6 +8,8 @@ import CommitHistory from './components/CommitHistory'
 import DiffView from './components/DiffView'
 import BranchSelector from './components/BranchSelector'
 import CommitGraph from './components/CommitGraph'
+import JoinRequestsPanel from './components/JoinRequestsPanel'
+import CollaboratorsPanel from './components/CollaboratorsPanel'
 import PendingCommits from './components/PendingCommits'
 import PushModal from './components/PushModal'
 import RunPanel from './components/RunPanel'
@@ -42,10 +44,19 @@ export default function Editor() {
   const [currentCommitId, setCurrentCommitId] = useState('')
   const [selectedBranch, setSelectedBranch] = useState(null)
   const [refreshSignal, setRefreshSignal] = useState(0)
+  const [joinRequestsRefreshSignal, setJoinRequestsRefreshSignal] = useState(0)
+  const [currentUserId, setCurrentUserId] = useState(null)
+  const [activeTab, setActiveTab] = useState('edit')
+  const [documentInfo, setDocumentInfo] = useState(null)
+  const [now, setNow] = useState(Date.now())
+  const [copiedInvite, setCopiedInvite] = useState(false)
+  const [inviteError, setInviteError] = useState('')
   const { token } = useAuth()
+  const navigate = useNavigate()
 
   const AUTO_COMMIT_ENABLED = false
   const AUTO_COMMIT_DELAY = 2 * 60 * 1000
+  const triggerRefresh = () => setRefreshSignal((current) => current + 1)
 
   const clearAutoCommitTimer = () => {
     if (autoCommitTimerRef.current) {
@@ -132,8 +143,123 @@ export default function Editor() {
     }
   }
 
+  const handleCopyInviteCode = async () => {
+    if (!documentInfo?.invite_code || !navigator.clipboard) return
+
+    try {
+      await navigator.clipboard.writeText(documentInfo.invite_code)
+      setCopiedInvite(true)
+      window.setTimeout(() => setCopiedInvite(false), 2000)
+    } catch (err) {
+      console.error('Clipboard write failed', err)
+    }
+  }
+
+  const handleRegenerateInviteCode = async () => {
+    if (!documentId || !token) return
+    setInviteError('')
+
+    try {
+      const response = await fetch(`http://localhost:1234/api/documents/${documentId}/regenerate-code`, {
+        method: 'PATCH',
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      })
+
+      const data = await response.json().catch(() => ({}))
+      if (!response.ok) {
+        setInviteError(data.error || 'Failed to regenerate invite code')
+        return
+      }
+
+      setDocumentInfo((cur) => ({ ...cur, ...data }))
+    } catch (err) {
+      setInviteError('Error regenerating invite code: ' + err.message)
+    }
+  }
+
+  const fetchDocumentInfo = async () => {
+    if (!documentId || !token) return false
+    try {
+      const res = await fetch(`http://localhost:1234/api/documents/${documentId}`, {
+        headers: { Authorization: `Bearer ${token}` },
+      })
+
+      if (res.status === 403) {
+        navigate('/documents', {
+          state: { message: 'You no longer have access to this document' },
+        })
+        return false
+      }
+
+      if (!res.ok) {
+        return false
+      }
+
+      const data = await res.json()
+      setDocumentInfo(data)
+      return true
+    } catch (err) {
+      // ignore
+      return false
+    }
+  }
+
+  const handleLeaveDocument = async () => {
+    if (!documentId || !token) return
+    if (!window.confirm("Leave this document? You'll lose access unless re-invited.")) {
+      return
+    }
+
+    try {
+      const response = await fetch(`http://localhost:1234/api/documents/${documentId}/leave`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      })
+
+      const data = await response.json().catch(() => ({}))
+      if (!response.ok) {
+        window.alert(data.error || 'Failed to leave document')
+        return
+      }
+
+      navigate('/documents')
+    } catch (err) {
+      window.alert('Unable to leave document: ' + err.message)
+    }
+  }
+
   useEffect(() => {
-    if (!documentId) return
+    if (!token) {
+      setCurrentUserId(null)
+      return
+    }
+
+    try {
+      const tokenPayload = token.split('.')[1]
+      if (!tokenPayload) {
+        setCurrentUserId(null)
+        return
+      }
+
+      const normalized = tokenPayload.replace(/-/g, '+').replace(/_/g, '/')
+      const decoded = JSON.parse(window.atob(normalized))
+      setCurrentUserId(decoded.userId || null)
+    } catch (err) {
+      setCurrentUserId(null)
+    }
+  }, [token])
+
+  useEffect(() => {
+    const intervalId = window.setInterval(() => setNow(Date.now()), 1000)
+    return () => window.clearInterval(intervalId)
+  }, [])
+
+  useEffect(() => {
+    if (!documentId || !token) return
 
     let view = null
     let socket = null
@@ -179,6 +305,31 @@ export default function Editor() {
           return
         }
 
+        if (payload?.type === 'notify' && payload?.room === documentId) {
+          const notifyPayload = payload.payload || {}
+          const eventName = notifyPayload.event
+
+          if (eventName === 'commits-pushed' || eventName === 'branches-changed') {
+            triggerRefresh()
+            return
+          }
+
+          if (eventName === 'access-revoked') {
+            const revokedUserId = notifyPayload.userId
+            if (revokedUserId && currentUserId && revokedUserId === currentUserId) {
+              window.alert('Your access to this document has been removed')
+              navigate('/documents')
+            }
+            return
+          }
+
+          if (eventName === 'join-request-created' && documentInfo?.is_owner) {
+            setJoinRequestsRefreshSignal((current) => current + 1)
+          }
+
+          return
+        }
+
         if (payload?.type !== 'update' || payload?.room !== documentId) {
           return
         }
@@ -214,7 +365,16 @@ export default function Editor() {
       })
     }
 
-    init()
+    async function loadDocument() {
+      const documentLoaded = await fetchDocumentInfo()
+      if (!documentLoaded || !active) {
+        return
+      }
+      await fetchLatestCommit()
+      init()
+    }
+
+    loadDocument()
 
     return () => {
       active = false
@@ -224,7 +384,7 @@ export default function Editor() {
       docRef.current = null
       clearAutoCommitTimer()
     }
-  }, [documentId])
+  }, [documentId, token])
 
   useEffect(() => {
     fetchLatestCommit()
@@ -308,13 +468,47 @@ export default function Editor() {
   return (
     <div className="row gx-4">
       <div className="col-lg-8">
-        <div className="mb-3">
-          <BranchSelector
-            currentCommitId={currentCommitId}
-            onBranchChange={(b) => { setSelectedBranch(b); if (b?.head_commit_id) setCurrentCommitId(b.head_commit_id) }}
-            refreshSignal={refreshSignal}
-            onForkPointChanged={() => setRefreshSignal((current) => current + 1)}
-          />
+        <div className="d-flex justify-content-between align-items-start mb-3 gap-2">
+          <ul className="nav nav-tabs mb-0">
+            <li className="nav-item">
+              <button
+                type="button"
+                className={`nav-link ${activeTab === 'edit' ? 'active' : ''}`}
+                onClick={() => setActiveTab('edit')}
+              >
+                Edit
+              </button>
+            </li>
+            <li className="nav-item">
+              <button
+                type="button"
+                className={`nav-link ${activeTab === 'run' ? 'active' : ''}`}
+                onClick={() => setActiveTab('run')}
+              >
+                Run
+              </button>
+            </li>
+          </ul>
+          {documentInfo && !documentInfo.is_owner && (
+            <button
+              type="button"
+              className="btn btn-outline-danger"
+              onClick={handleLeaveDocument}
+            >
+              Leave Document
+            </button>
+          )}
+        </div>
+
+        <div className="tab-content">
+          <div className={`tab-pane fade ${activeTab === 'edit' ? 'show active' : ''}`}>
+            <div className="mb-3">
+              <BranchSelector
+                currentCommitId={currentCommitId}
+                refreshSignal={refreshSignal}
+                onBranchChange={(b) => { setSelectedBranch(b); if (b?.head_commit_id) setCurrentCommitId(b.head_commit_id) }}
+                onDataChanged={triggerRefresh}
+              />
         </div>
         <div className="mb-3">
           <PendingCommits
@@ -324,8 +518,9 @@ export default function Editor() {
             refreshSignal={refreshSignal}
             onPush={async () => {
               await fetchLatestCommit()
-              setRefreshSignal((current) => current + 1)
+              triggerRefresh()
             }}
+            onDataChanged={triggerRefresh}
             PushModalComponent={PushModal}
           />
         </div>
@@ -353,16 +548,19 @@ export default function Editor() {
           </div>
         )}
         <div ref={editorRef} style={{ minHeight: '240px' }} />
-        <RunPanel
-          documentId={documentId}
-          getCode={() => {
-            const fallbackText = editorRef.current?.textContent || ''
-            return docRef.current?.getText?.('codemirror')?.toString?.() || fallbackText
-          }}
-        />
+          </div>
+
+          <div className={`tab-pane fade ${activeTab === 'run' ? 'show active' : ''}`}>
+            <RunPanel
+              documentId={documentId}
+              getCode={() => docRef.current?.getText('codemirror').toString()}
+            />
+          </div>
+        </div>
       </div>
       <div className="col-lg-4">
         <CommitHistory
+          refreshSignal={refreshSignal}
           onCheckout={handleCheckoutCommit}
           onSelectForDiff={handleSelectForDiff}
           selectedForDiff={compareSelection}
@@ -381,6 +579,58 @@ export default function Editor() {
             }}
           />
         </div>
+        {documentInfo?.is_owner && (
+          <>
+            <div className="card mt-4">
+              <div className="card-body">
+                <h5 className="card-title">Invite Code</h5>
+                <p className="card-text mb-2">
+                  Share this code with collaborators to let them request access.
+                </p>
+                <div className="d-flex flex-column gap-2">
+                  <div className="d-flex flex-wrap align-items-center gap-2">
+                    <code className="badge bg-light text-dark border border-secondary rounded-pill text-monospace px-2 py-1">
+                      {documentInfo.invite_code || 'No code generated'}
+                    </code>
+                    {documentInfo.code_expires_at && (
+                      <span className="small text-secondary">
+                        {new Date(documentInfo.code_expires_at).getTime() > now
+                          ? `expires in ${Math.floor((new Date(documentInfo.code_expires_at).getTime() - now) / 60000)}:${String(
+                              Math.floor(((new Date(documentInfo.code_expires_at).getTime() - now) / 1000) % 60)
+                            ).padStart(2, '0')}`
+                          : 'Code expired'}
+                      </span>
+                    )}
+                  </div>
+                  <div className="d-flex gap-2 flex-wrap">
+                    <button
+                      type="button"
+                      className="btn btn-outline-secondary btn-sm"
+                      onClick={handleCopyInviteCode}
+                      disabled={!documentInfo.invite_code}
+                    >
+                      {copiedInvite ? 'Copied' : 'Copy code'}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-outline-primary btn-sm"
+                      onClick={handleRegenerateInviteCode}
+                    >
+                      Regenerate
+                    </button>
+                  </div>
+                  {inviteError && <div className="alert alert-danger mb-0">{inviteError}</div>}
+                </div>
+              </div>
+            </div>
+            <div className="mt-4">
+              <JoinRequestsPanel documentId={documentId} refreshSignal={joinRequestsRefreshSignal} />
+            </div>
+            <div className="mt-4">
+              <CollaboratorsPanel documentId={documentId} />
+            </div>
+          </>
+        )}
       </div>
     </div>
   )

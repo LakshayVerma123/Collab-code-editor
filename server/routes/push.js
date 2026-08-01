@@ -1,6 +1,7 @@
 const express = require('express')
 const db = require('../db')
 const { requireAuth } = require('../middleware/auth')
+const ws = require('../websocket')
 
 const router = express.Router({ mergeParams: true })
 router.use(requireAuth)
@@ -10,7 +11,7 @@ async function verifyDocumentAccess(documentId, userId) {
     `SELECT d.id
      FROM documents d
      LEFT JOIN document_collaborators dc ON d.id = dc.document_id
-     WHERE d.id = $1 AND (d.owner_id = $2 OR dc.user_id = $2)`,
+     WHERE d.id = $1 AND (d.owner_id = $2 OR (dc.user_id = $2 AND dc.status = 'active'))`,
     [documentId, userId]
   )
   return result.rows.length > 0
@@ -133,6 +134,13 @@ router.post('/', async (req, res) => {
     )
 
     await client.query('COMMIT')
+
+    try {
+      ws.broadcastToRoom(docId, { event: 'commits-pushed', branchId: updatedBranch.id })
+    } catch (broadcastError) {
+      console.error('Broadcast push notification error', broadcastError)
+    }
+
     return res.json({ branch: updatedBranch, commits: pushedCommitsResult.rows })
   } catch (err) {
     await client.query('ROLLBACK')
